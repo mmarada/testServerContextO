@@ -24,9 +24,14 @@ merely ends with it, so ``services/ledger/*`` matches both
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
 
 _CRITICAL_FILE_KEYWORDS = (
     "billing",
@@ -262,7 +267,32 @@ class PolicyReloader:
         self.policy = load_policy(self.path)
         self.reloads = 0
         self.last_error: str | None = None
+        self.loaded_at = _utc_now_iso()
+        self.error_at: str | None = None
         self._attempted_sig = self._signature()
+
+    def status(self) -> dict:
+        """Snapshot of what the reloader is serving, for persisting to the dashboard.
+
+        Plain values only, so the pipeline can compare successive snapshots
+        with ``==`` and write to SQLite only when something actually changed.
+        ``last_error``/``error_at`` describe the most recent *rejected* revision
+        and are cleared as soon as a good revision is read again.
+        """
+        return {
+            "path": self.path,
+            "rule_count": len(self.policy.rules),
+            "high_count_threshold": self.policy.high_count_threshold,
+            "medium_count_threshold": self.policy.medium_count_threshold,
+            "loaded_at": self.loaded_at,
+            "reloads": self.reloads,
+            "last_error": self.last_error,
+            "error_at": self.error_at,
+        }
+
+    def _reject(self, error: str) -> None:
+        self.last_error = error
+        self.error_at = _utc_now_iso()
 
     def _signature(self) -> tuple[int, int, int] | None:
         if not self.path:
@@ -282,7 +312,7 @@ class PolicyReloader:
         self._attempted_sig = sig
 
         if sig is None:
-            self.last_error = f"{self.path} is missing"
+            self._reject(f"{self.path} is missing")
             self._log(
                 f"[ContextO] severity rules: {self.path} is missing; "
                 f"keeping last good policy ({len(self.policy.rules)} rules)"
@@ -291,7 +321,7 @@ class PolicyReloader:
         try:
             new_policy = load_policy(self.path)
         except Exception as e:  # noqa: BLE001 — YAML errors aren't ValueErrors
-            self.last_error = str(e)
+            self._reject(str(e))
             self._log(
                 f"[ContextO] severity rules: reload of {self.path} rejected ({e}); "
                 f"keeping last good policy ({len(self.policy.rules)} rules)"
@@ -299,12 +329,14 @@ class PolicyReloader:
             return self.policy
 
         self.last_error = None
+        self.error_at = None
         if new_policy == self.policy:
             self._log(f"[ContextO] severity rules: {self.path} touched, rules unchanged")
             return self.policy
         old_count = len(self.policy.rules)
         self.policy = new_policy
         self.reloads += 1
+        self.loaded_at = _utc_now_iso()
         self._log(
             f"[ContextO] severity rules: reloaded {self.path} "
             f"({old_count} -> {len(new_policy.rules)} rules, thresholds "

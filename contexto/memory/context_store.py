@@ -58,7 +58,34 @@ CREATE TABLE IF NOT EXISTS webhook_retry_queue (
     created_at TEXT,
     updated_at TEXT
 );
+
+-- Single row (id = 1) mirroring the pipeline's PolicyReloader, so the Flask
+-- dashboard (a separate process) can show which severity rules are live and
+-- whether the last edit to the rules file was rejected.
+CREATE TABLE IF NOT EXISTS rules_status (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    path TEXT,
+    rule_count INTEGER,
+    high_count_threshold INTEGER,
+    medium_count_threshold INTEGER,
+    loaded_at TEXT,
+    reloads INTEGER,
+    last_error TEXT,
+    error_at TEXT,
+    updated_at TEXT
+);
 """
+
+_RULES_STATUS_FIELDS = (
+    "path",
+    "rule_count",
+    "high_count_threshold",
+    "medium_count_threshold",
+    "loaded_at",
+    "reloads",
+    "last_error",
+    "error_at",
+)
 
 _RETRY_BASE_DELAY_SECONDS = 30
 _RETRY_MAX_ATTEMPTS = 5
@@ -526,6 +553,23 @@ class ContextStore:
             "consecutive_failures": int(failures or 0),
         }
 
+    async def write_rules_status(self, status: dict[str, Any]) -> None:
+        """Upsert the single rules_status row from PolicyReloader.status()."""
+        values = [status.get(k) for k in _RULES_STATUS_FIELDS]
+        cols = ", ".join(_RULES_STATUS_FIELDS)
+        marks = ", ".join("?" for _ in _RULES_STATUS_FIELDS)
+        updates = ", ".join(f"{k} = excluded.{k}" for k in _RULES_STATUS_FIELDS)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                f"""
+                INSERT INTO rules_status (id, {cols}, updated_at)
+                VALUES (1, {marks}, ?)
+                ON CONFLICT(id) DO UPDATE SET {updates}, updated_at = excluded.updated_at
+                """,
+                (*values, _utc_now_iso()),
+            )
+            await db.commit()
+
     async def get_all_file_contexts(self) -> list[dict[str, Any]]:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
@@ -732,5 +776,24 @@ def read_all_file_contexts_sync(db_path: str | Path) -> list[dict[str, Any]]:
             "SELECT * FROM file_context ORDER BY datetime(updated_at) DESC"
         )
         return [_sqlite_row_to_dict_sync(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def read_rules_status_sync(db_path: str | Path) -> dict[str, Any] | None:
+    """The pipeline's last-written rules status, or None if it never wrote one.
+
+    None also covers a DB created before rules_status existed, so the
+    dashboard can say "pipeline hasn't reported yet" instead of erroring.
+    """
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            cur = conn.execute("SELECT * FROM rules_status WHERE id = 1")
+        except sqlite3.OperationalError:
+            return None
+        row = cur.fetchone()
+        return dict(row) if row else None
     finally:
         conn.close()

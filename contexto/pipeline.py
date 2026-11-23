@@ -268,6 +268,10 @@ async def run_pipeline(settings: Settings | None = None) -> None:
         retry_max_attempts=settings.retry_max_attempts,
     )
     await store.init()
+    # Mirror the reloader into SQLite so /dashboard can show which rules are
+    # live and whether an edit was rejected. Written only when it changes.
+    rules_status = severity_rules.status()
+    await store.write_rules_status(rules_status)
 
     seen_trace_ids: set[str] = set()
     last_commit_poll = 0.0
@@ -292,6 +296,9 @@ async def run_pipeline(settings: Settings | None = None) -> None:
     while True:
         try:
             severity_policy = severity_rules.current()
+            if severity_rules.status() != rules_status:
+                rules_status = severity_rules.status()
+                await store.write_rules_status(rules_status)
             logs = await poll_logs(settings.log_source_url)
             new_errors = [l for l in logs if l.get("trace_id") and l["trace_id"] not in seen_trace_ids]
 
