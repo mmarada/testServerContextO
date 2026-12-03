@@ -20,6 +20,7 @@ from contexto.memory.context_store import (
     read_recent_incidents_sync,
     read_recent_webhook_log_sync,
     read_recent_webhook_retries_sync,
+    read_recent_severity_changes_sync,
     read_rules_status_sync,
     retry_webhook_now_sync,
     snooze_incident_sync,
@@ -310,6 +311,12 @@ def get_rules_status():
     return jsonify(read_rules_status_sync(_db_path()))
 
 
+@app.route("/api/severity-changes")
+def get_severity_changes():
+    """Incidents whose severity or reason was re-computed after a rules change."""
+    return jsonify(read_recent_severity_changes_sync(_db_path(), limit=10))
+
+
 @app.route("/api/webhook-retries/<int:retry_id>/retry-now", methods=["POST", "OPTIONS"])
 def retry_webhook_now_route(retry_id):
     if request.method == "OPTIONS":
@@ -417,6 +424,8 @@ def dashboard():
     .rules.ok { border-left-color: #4ade80; }
     .rules.bad { border-left-color: #f87171; }
     .rules.idle { border-left-color: var(--muted); color: var(--muted); }
+    .changes { margin: -0.5rem 0 1.25rem; font-size: 0.8rem; color: var(--muted); }
+    .changes li { margin: 0.15rem 0; }
     .rules .err { margin-top: 0.35rem; color: #f87171; white-space: pre-wrap; }
     .pill {
       display: inline-block;
@@ -435,6 +444,7 @@ def dashboard():
   </header>
   <main>
     <div id="rules-status" class="rules idle">Severity rules: …</div>
+    <div id="severity-changes" class="changes" hidden></div>
     <h2>Recent incidents <span class="pill" id="digest-pending-count">held for LOW digest: …</span></h2>
     <table>
       <thead>
@@ -495,7 +505,7 @@ def dashboard():
   </main>
   <script>
     async function load() {
-      const [inc, ctx, hooks, retries, manualRetries, digestPending, rules] = await Promise.all([
+      const [inc, ctx, hooks, retries, manualRetries, digestPending, rules, sevChanges] = await Promise.all([
         fetch('/api/incidents').then(r => r.json()),
         fetch('/api/file-context').then(r => r.json()),
         fetch('/api/webhook-log').then(r => r.json()),
@@ -503,6 +513,7 @@ def dashboard():
         fetch('/api/webhook-log/manual-retry-count').then(r => r.json()),
         fetch('/api/incidents/digest-pending-count').then(r => r.json()),
         fetch('/api/rules-status').then(r => r.json()),
+        fetch('/api/severity-changes').then(r => r.json()),
       ]);
       document.getElementById('digest-pending-count').textContent =
         `held for LOW digest: ${digestPending.count ?? 0}`;
@@ -515,6 +526,7 @@ def dashboard():
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
       }[c]));
       renderRules(rules, esc);
+      renderSeverityChanges(sevChanges, esc, SEV_COLOR);
       const ib = document.getElementById('incidents-body');
       ib.innerHTML = (inc || []).map(r => {
         const sev = (r.severity || 'LOW').toUpperCase();
@@ -595,6 +607,16 @@ def dashboard():
         el.className = 'rules ok';
         el.innerHTML = `Severity rules: ${live}`;
       }
+    }
+    function renderSeverityChanges(rows, esc, SEV_COLOR) {
+      const el = document.getElementById('severity-changes');
+      const moves = (rows || []).filter(r => r.old_severity !== r.new_severity);
+      if (!moves.length) { el.hidden = true; el.innerHTML = ''; return; }
+      const sev = s => `<span style="color:${SEV_COLOR[s] || 'inherit'};font-weight:600">${esc(s)}</span>`;
+      el.hidden = false;
+      el.innerHTML = 'Re-classified after rules changes:<ul>' + moves.map(r =>
+        `<li class="mono">${esc(r.changed_at)} &middot; ${esc(r.file_path)} ${sev(r.old_severity)} &rarr; ${sev(r.new_severity)}` +
+        ` <span title="${esc(r.cause)}">(${esc(r.new_reason)})</span></li>`).join('') + '</ul>';
     }
     async function retryNow(retryId) {
       await fetch(`/api/webhook-retries/${retryId}/retry-now`, { method: 'POST' });

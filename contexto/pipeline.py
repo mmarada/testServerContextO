@@ -215,8 +215,93 @@ def _incident_row(
         "root_cause": trace_map.get("root_cause", ""),
         "severity": severity,
         "severity_reason": severity_reason,
+        "error_type": error_type,
+        "classified_error_count": error_count,
         "created_at": trace_map.get("created_at") or error.get("timestamp"),
     }
+
+
+def _reclassify(
+    rows: list[dict[str, Any]], policy: SeverityPolicy
+) -> list[dict[str, Any]]:
+    """Re-run explain() on stored inputs; return only rows whose result moved.
+
+    Uses the error_type and hit count recorded when each incident was first
+    classified, so the only thing that can change the answer is the policy.
+    Recurrences since then are deliberately not folded in: a rules edit
+    should not double as a silent "escalate everything that kept firing".
+    """
+    changes = []
+    for row in rows:
+        new_sev, new_reason = explain_severity(
+            row["file_path"],
+            int(row["classified_error_count"]),
+            row["error_type"],
+            policy,
+        )
+        if new_sev == row["severity"] and new_reason == row["severity_reason"]:
+            continue
+        changes.append(
+            {
+                "incident_id": row["incident_id"],
+                "file_path": row["file_path"],
+                "old_severity": row["severity"],
+                "new_severity": new_sev,
+                "old_reason": row["severity_reason"],
+                "new_reason": new_reason,
+            }
+        )
+    return changes
+
+
+async def _reclassify_incidents(
+    store: ContextStore,
+    settings: Settings,
+    policy: SeverityPolicy,
+    cause: str,
+) -> list[dict[str, Any]]:
+    """Bring stored incident severities in line with the policy now in force.
+
+    Reason-only changes (same level, e.g. a rule renumbered) are applied too,
+    so the "why" on the dashboard never cites a rule index that moved. LOW
+    incidents still waiting for the digest that are now MEDIUM/HIGH are
+    pulled out of it and alerted on their own.
+    """
+    rows, legacy = await store.get_classification_inputs()
+    changes = _reclassify(rows, policy)
+    released = await store.apply_severity_changes(changes, cause)
+    level_moves = [c for c in changes if c["old_severity"] != c["new_severity"]]
+    for c in level_moves:
+        print(
+            f"[ContextO] pipeline: re-classified {c['incident_id']} ({c['file_path']}) "
+            f"{c['old_severity']} -> {c['new_severity']} ({c['new_reason']})"
+        )
+    if changes or legacy:
+        print(
+            f"[ContextO] pipeline: {cause}: {len(level_moves)} severity changes, "
+            f"{len(changes) - len(level_moves)} reason-only, {len(rows)} checked"
+            + (f", {legacy} older incidents skipped (no stored inputs)" if legacy else "")
+        )
+    for incident_id in released:
+        incident = await store.get_incident(incident_id)
+        if incident is None or not settings.slack_webhook_url:
+            continue
+        ok = await notify_slack(settings.slack_webhook_url, incident)
+        await store.log_webhook_delivery(
+            incident_id=incident_id,
+            trace_id=incident["trace_id"],
+            kind="slack:reclassified",
+            success=ok,
+            detail="" if ok else "non-200 response or request failed",
+        )
+        if not ok:
+            await store.enqueue_webhook_retry(
+                incident_id=incident_id,
+                trace_id=incident["trace_id"],
+                kind="slack:reclassified",
+                payload=incident,
+            )
+    return changes
 
 
 async def _process_webhook_retries(store: ContextStore, settings: Settings) -> None:
@@ -272,6 +357,10 @@ async def run_pipeline(settings: Settings | None = None) -> None:
     # live and whether an edit was rejected. Written only when it changes.
     rules_status = severity_rules.status()
     await store.write_rules_status(rules_status)
+    # The rules may have been edited while the pipeline was down; re-check
+    # stored incidents once so the dashboard reflects the rules now in force.
+    await _reclassify_incidents(store, settings, severity_rules.policy, "startup")
+    last_reloads = severity_rules.reloads
 
     seen_trace_ids: set[str] = set()
     last_commit_poll = 0.0
@@ -299,6 +388,11 @@ async def run_pipeline(settings: Settings | None = None) -> None:
             if severity_rules.status() != rules_status:
                 rules_status = severity_rules.status()
                 await store.write_rules_status(rules_status)
+            if severity_rules.reloads != last_reloads:
+                last_reloads = severity_rules.reloads
+                await _reclassify_incidents(
+                    store, settings, severity_policy, f"rules reload #{last_reloads}"
+                )
             logs = await poll_logs(settings.log_source_url)
             new_errors = [l for l in logs if l.get("trace_id") and l["trace_id"] not in seen_trace_ids]
 

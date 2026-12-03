@@ -74,6 +74,20 @@ CREATE TABLE IF NOT EXISTS rules_status (
     error_at TEXT,
     updated_at TEXT
 );
+
+-- Append-only audit of severity changes made to existing incidents when the
+-- severity rules change (hot reload or pipeline restart with new rules).
+CREATE TABLE IF NOT EXISTS severity_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id TEXT NOT NULL,
+    file_path TEXT,
+    old_severity TEXT,
+    new_severity TEXT,
+    old_reason TEXT,
+    new_reason TEXT,
+    cause TEXT,
+    changed_at TEXT
+);
 """
 
 _RULES_STATUS_FIELDS = (
@@ -106,6 +120,17 @@ _MIGRATE_SEVERITY_REASON = (
     "ALTER TABLE incident_log ADD COLUMN severity_reason TEXT DEFAULT NULL"
 )
 
+# What explain() was given when the incident was classified, so a later rules
+# change can re-run the *same* classification under the new policy without
+# also folding in hits that arrived since. Rows written before these columns
+# existed have NULLs and are left alone on re-classification.
+_MIGRATE_ERROR_TYPE = (
+    "ALTER TABLE incident_log ADD COLUMN error_type TEXT DEFAULT NULL"
+)
+_MIGRATE_CLASSIFIED_COUNT = (
+    "ALTER TABLE incident_log ADD COLUMN classified_error_count INTEGER DEFAULT NULL"
+)
+
 LOW_DIGEST_KIND = "slack:low_digest"
 
 
@@ -134,6 +159,8 @@ class ContextStore:
                 _MIGRATE_DIGEST_QUEUED,
                 _MIGRATE_DIGESTED,
                 _MIGRATE_SEVERITY_REASON,
+                _MIGRATE_ERROR_TYPE,
+                _MIGRATE_CLASSIFIED_COUNT,
             ):
                 try:
                     await db.execute(migration)
@@ -300,8 +327,9 @@ class ContextStore:
                     INSERT INTO incident_log (
                         incident_id, trace_id, commit_sha, user_action, log_trace,
                         file_path, line_number, root_cause, severity,
-                        severity_reason, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        severity_reason, error_type, classified_error_count,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         incident_dict["incident_id"],
@@ -314,6 +342,8 @@ class ContextStore:
                         incident_dict.get("root_cause", ""),
                         incident_dict.get("severity", "LOW"),
                         incident_dict.get("severity_reason"),
+                        incident_dict.get("error_type"),
+                        incident_dict.get("classified_error_count"),
                         incident_dict.get("created_at", _utc_now_iso()),
                     ),
                 )
@@ -570,6 +600,111 @@ class ContextStore:
             )
             await db.commit()
 
+    async def get_classification_inputs(self) -> tuple[list[dict[str, Any]], int]:
+        """Incidents that can be re-classified, plus how many cannot.
+
+        Returns (rows, legacy_count). Rows carry the stored explain() inputs
+        and current severity/reason plus digest state. legacy_count is the
+        number of incidents logged before the inputs were recorded.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT incident_id, trace_id, file_path, error_type,
+                       classified_error_count, severity, severity_reason,
+                       digest_queued_at, digested_at
+                FROM incident_log
+                WHERE error_type IS NOT NULL AND classified_error_count IS NOT NULL
+                """
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+            cur = await db.execute(
+                """
+                SELECT COUNT(*) FROM incident_log
+                WHERE error_type IS NULL OR classified_error_count IS NULL
+                """
+            )
+            legacy = int((await cur.fetchone())[0])
+        return rows, legacy
+
+    async def apply_severity_changes(
+        self, changes: list[dict[str, Any]], cause: str
+    ) -> list[str]:
+        """Write re-classified severities and audit them in one transaction.
+
+        Each change needs incident_id, file_path, old/new severity and reason.
+        The UPDATE is guarded on the old severity *and* reason so a row that
+        moved underneath us is skipped rather than overwritten, and only
+        applied rows get a severity_changes entry.
+
+        An incident still waiting in the LOW digest that is no longer LOW is
+        taken out of the digest (digest_queued_at cleared) so it is not
+        reported as LOW later; its id is returned so the caller can alert it
+        individually instead.
+        """
+        released: list[str] = []
+        if not changes:
+            return released
+        now = _utc_now_iso()
+        async with aiosqlite.connect(self.db_path) as db:
+            for ch in changes:
+                cur = await db.execute(
+                    """
+                    UPDATE incident_log SET severity = ?, severity_reason = ?
+                    WHERE incident_id = ? AND severity IS ? AND severity_reason IS ?
+                    """,
+                    (
+                        ch["new_severity"],
+                        ch["new_reason"],
+                        ch["incident_id"],
+                        ch["old_severity"],
+                        ch["old_reason"],
+                    ),
+                )
+                if cur.rowcount != 1:
+                    continue
+                await db.execute(
+                    """
+                    INSERT INTO severity_changes (
+                        incident_id, file_path, old_severity, new_severity,
+                        old_reason, new_reason, cause, changed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ch["incident_id"],
+                        ch.get("file_path"),
+                        ch["old_severity"],
+                        ch["new_severity"],
+                        ch["old_reason"],
+                        ch["new_reason"],
+                        cause,
+                        now,
+                    ),
+                )
+                if ch["new_severity"] != "LOW":
+                    cur = await db.execute(
+                        """
+                        UPDATE incident_log SET digest_queued_at = NULL
+                        WHERE incident_id = ?
+                          AND digest_queued_at IS NOT NULL AND digested_at IS NULL
+                        """,
+                        (ch["incident_id"],),
+                    )
+                    if cur.rowcount == 1:
+                        released.append(ch["incident_id"])
+            await db.commit()
+        return released
+
+    async def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM incident_log WHERE incident_id = ?", (incident_id,)
+            )
+            row = await cur.fetchone()
+            return _row_to_dict(row) if row else None
+
     async def get_all_file_contexts(self) -> list[dict[str, Any]]:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
@@ -795,5 +930,23 @@ def read_rules_status_sync(db_path: str | Path) -> dict[str, Any] | None:
             return None
         row = cur.fetchone()
         return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def read_recent_severity_changes_sync(
+    db_path: str | Path, limit: int = 10
+) -> list[dict[str, Any]]:
+    """Newest re-classifications first; [] for a DB that predates the table."""
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            cur = conn.execute(
+                "SELECT * FROM severity_changes ORDER BY id DESC LIMIT ?", (limit,)
+            )
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
