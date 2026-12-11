@@ -90,7 +90,7 @@ from contexto.notifications.slack_notifier import (
     notify_slack,
     post_slack_payload,
 )
-from contexto.severity import PolicyReloader, SeverityPolicy
+from contexto.severity import PolicyReloader, SeverityPolicy, reclassify
 from contexto.severity import explain as explain_severity
 from live_agent import build_mcp_client, run_tracer
 
@@ -224,34 +224,8 @@ def _incident_row(
 def _reclassify(
     rows: list[dict[str, Any]], policy: SeverityPolicy
 ) -> list[dict[str, Any]]:
-    """Re-run explain() on stored inputs; return only rows whose result moved.
-
-    Uses the error_type and hit count recorded when each incident was first
-    classified, so the only thing that can change the answer is the policy.
-    Recurrences since then are deliberately not folded in: a rules edit
-    should not double as a silent "escalate everything that kept firing".
-    """
-    changes = []
-    for row in rows:
-        new_sev, new_reason = explain_severity(
-            row["file_path"],
-            int(row["classified_error_count"]),
-            row["error_type"],
-            policy,
-        )
-        if new_sev == row["severity"] and new_reason == row["severity_reason"]:
-            continue
-        changes.append(
-            {
-                "incident_id": row["incident_id"],
-                "file_path": row["file_path"],
-                "old_severity": row["severity"],
-                "new_severity": new_sev,
-                "old_reason": row["severity_reason"],
-                "new_reason": new_reason,
-            }
-        )
-    return changes
+    """See contexto.severity.reclassify (shared with the dashboard preview)."""
+    return reclassify(rows, policy)
 
 
 async def _reclassify_incidents(

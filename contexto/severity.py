@@ -172,6 +172,21 @@ def load_policy(path: str | None) -> SeverityPolicy:
     return policy_from_dict(yaml.safe_load(file.read_text(encoding="utf-8")))
 
 
+def parse_policy_text(text: str) -> SeverityPolicy:
+    """Validate rules YAML given as a string (e.g. pasted into the dashboard).
+
+    Same checks as load_policy(), but YAML syntax errors are raised as
+    ValueError too, so a caller can report every kind of bad input one way.
+    """
+    import yaml
+
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"severity rules: invalid YAML: {exc}") from exc
+    return policy_from_dict(raw)
+
+
 def classify(
     file_path: str,
     error_count: int,
@@ -243,6 +258,83 @@ def explain(
             why = f"{rule_ref} caps at {rule.max_severity} (would be {result}: {why})"
             result = rule.max_severity
     return result, why
+
+
+def reclassify(
+    rows: list[dict[str, Any]], policy: SeverityPolicy
+) -> list[dict[str, Any]]:
+    """Re-run explain() on stored inputs; return only rows whose result moved.
+
+    Uses the error_type and hit count recorded when each incident was first
+    classified, so the only thing that can change the answer is the policy.
+    Recurrences since then are deliberately not folded in: a rules edit
+    should not double as a silent "escalate everything that kept firing".
+    """
+    changes = []
+    for row in rows:
+        new_sev, new_reason = explain(
+            row["file_path"],
+            int(row["classified_error_count"]),
+            row["error_type"],
+            policy,
+        )
+        if new_sev == row["severity"] and new_reason == row["severity_reason"]:
+            continue
+        changes.append(
+            {
+                "incident_id": row["incident_id"],
+                "file_path": row["file_path"],
+                "old_severity": row["severity"],
+                "new_severity": new_sev,
+                "old_reason": row["severity_reason"],
+                "new_reason": new_reason,
+            }
+        )
+    return changes
+
+
+def preview_reclassification(
+    rows: list[dict[str, Any]], legacy: int, policy: SeverityPolicy
+) -> dict[str, Any]:
+    """What applying ``policy`` would do to stored incidents, without doing it.
+
+    Runs the exact replay the pipeline runs on a rules reload (reclassify()),
+    so the preview cannot drift from what actually happens. Rows need the
+    same columns as ContextStore.get_classification_inputs(), including
+    digest state: an incident still waiting in the LOW digest that would move
+    up is counted as ``would_alert``, because the pipeline pulls it out of the
+    digest and sends it to Slack on its own. Downgrades never alert.
+    """
+    changes = reclassify(rows, policy)
+    by_id = {r["incident_id"]: r for r in rows}
+    transitions: dict[str, int] = {}
+    level_changes = []
+    would_alert = 0
+    for ch in changes:
+        if ch["old_severity"] == ch["new_severity"]:
+            continue
+        key = f"{ch['old_severity']}->{ch['new_severity']}"
+        transitions[key] = transitions.get(key, 0) + 1
+        row = by_id[ch["incident_id"]]
+        pending_digest = bool(row.get("digest_queued_at")) and not row.get("digested_at")
+        alert = ch["new_severity"] != "LOW" and pending_digest
+        would_alert += alert
+        level_changes.append({**ch, "would_alert": alert})
+    order = {lvl: i for i, lvl in enumerate(LEVELS)}
+    level_changes.sort(
+        key=lambda c: (-order.get(c["new_severity"], -1), c["file_path"] or "")
+    )
+    return {
+        "rule_count": len(policy.rules),
+        "high_count_threshold": policy.high_count_threshold,
+        "medium_count_threshold": policy.medium_count_threshold,
+        "checked": len(rows),
+        "legacy_skipped": legacy,
+        "level_changes": level_changes,
+        "reason_only": len(changes) - len(level_changes),
+        "transitions": transitions,
+        "would_alert": would_alert,
+    }
 
 
 class PolicyReloader:

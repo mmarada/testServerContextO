@@ -12,11 +12,14 @@ import report_engine
 import user_service
 from flask import Flask, jsonify, render_template_string, request
 
+from contexto.severity import parse_policy_text, preview_reclassification
+
 from contexto.memory.context_store import (
     ContextStore,
     count_pending_digest_sync,
     count_recent_manual_retries_sync,
     read_all_file_contexts_sync,
+    read_classification_inputs_sync,
     read_recent_incidents_sync,
     read_recent_webhook_log_sync,
     read_recent_webhook_retries_sync,
@@ -317,6 +320,43 @@ def get_severity_changes():
     return jsonify(read_recent_severity_changes_sync(_db_path(), limit=10))
 
 
+MAX_RULES_PREVIEW_BYTES = 64 * 1024
+
+
+@app.route("/api/severity-rules/preview", methods=["POST", "OPTIONS"])
+def preview_severity_rules():
+    """Dry-run a severity rules edit against stored incidents; writes nothing.
+
+    Body: the rules YAML as-is (any content type), or JSON
+    {"rules_yaml": "..."}. An empty document previews the built-in keyword
+    policy, i.e. what unsetting SEVERITY_RULES_PATH would do.
+
+    The comparison is against each incident's *stored* severity, which is
+    what the pipeline applied under the rules it is serving now, so the
+    answer is exactly what the pipeline's reload replay would change.
+    Invalid rules return 400 with the same message the pipeline would log.
+    """
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if (request.content_length or 0) > MAX_RULES_PREVIEW_BYTES:
+        return jsonify({"ok": False, "error": "rules document too large"}), 413
+    if request.is_json:
+        body = request.get_json(silent=True)
+        text = body.get("rules_yaml") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            return jsonify({"ok": False, "error": "expected JSON {\"rules_yaml\": \"...\"}"}), 400
+    else:
+        text = request.get_data(as_text=True)
+    if len(text.encode("utf-8")) > MAX_RULES_PREVIEW_BYTES:
+        return jsonify({"ok": False, "error": "rules document too large"}), 413
+    try:
+        policy = parse_policy_text(text)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    rows, legacy = read_classification_inputs_sync(_db_path())
+    return jsonify({"ok": True, **preview_reclassification(rows, legacy, policy)})
+
+
 @app.route("/api/webhook-retries/<int:retry_id>/retry-now", methods=["POST", "OPTIONS"])
 def retry_webhook_now_route(retry_id):
     if request.method == "OPTIONS":
@@ -421,6 +461,11 @@ def dashboard():
       background: var(--panel);
       font-size: 0.85rem;
     }
+    .preview { margin: 0 0 1rem; }
+    .preview summary { cursor: pointer; color: var(--muted); }
+    .preview textarea { width: 100%; box-sizing: border-box; margin: 0.5rem 0; font-family: ui-monospace, monospace; background: transparent; color: inherit; border: 1px solid #333; }
+    .preview .err { color: #f87171; white-space: pre-wrap; }
+    .preview .muted { color: var(--muted); font-size: 0.85rem; }
     .rules.ok { border-left-color: #4ade80; }
     .rules.bad { border-left-color: #f87171; }
     .rules.idle { border-left-color: var(--muted); color: var(--muted); }
@@ -445,6 +490,14 @@ def dashboard():
   <main>
     <div id="rules-status" class="rules idle">Severity rules: …</div>
     <div id="severity-changes" class="changes" hidden></div>
+    <details id="rules-preview" class="preview">
+      <summary>Preview a rules edit (dry run, nothing is saved)</summary>
+      <textarea id="rules-preview-text" rows="8" spellcheck="false"
+        placeholder="rules:&#10;  - pattern: report_engine.py&#10;    max_severity: LOW"></textarea>
+      <div><button type="button" onclick="previewRules()">Preview</button>
+        <span class="muted">Paste the full rules file you are about to save.</span></div>
+      <div id="rules-preview-result"></div>
+    </details>
     <h2>Recent incidents <span class="pill" id="digest-pending-count">held for LOW digest: …</span></h2>
     <table>
       <thead>
@@ -617,6 +670,42 @@ def dashboard():
       el.innerHTML = 'Re-classified after rules changes:<ul>' + moves.map(r =>
         `<li class="mono">${esc(r.changed_at)} &middot; ${esc(r.file_path)} ${sev(r.old_severity)} &rarr; ${sev(r.new_severity)}` +
         ` <span title="${esc(r.cause)}">(${esc(r.new_reason)})</span></li>`).join('') + '</ul>';
+    }
+    async function previewRules() {
+      const SEV_COLOR = { HIGH: '#f87171', MEDIUM: '#fbbf24', LOW: '#4ade80' };
+      const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+      const out = document.getElementById('rules-preview-result');
+      out.textContent = 'Checking…';
+      let res;
+      try {
+        const r = await fetch('/api/severity-rules/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rules_yaml: document.getElementById('rules-preview-text').value }),
+        });
+        res = await r.json();
+      } catch (e) {
+        out.innerHTML = `<div class="err">Preview failed: ${esc(e)}</div>`;
+        return;
+      }
+      if (!res.ok) {
+        out.innerHTML = `<div class="err">Would be rejected: ${esc(res.error)}</div>`;
+        return;
+      }
+      const sev = s => `<span style="color:${SEV_COLOR[s] || 'inherit'};font-weight:600">${esc(s)}</span>`;
+      const moves = res.level_changes || [];
+      let html = `<p class="mono">${esc(res.rule_count)} rules &middot; checked ${esc(res.checked)} incidents` +
+        ` &middot; ${esc(moves.length)} would change level, ${esc(res.reason_only)} reason only` +
+        ` &middot; ${esc(res.would_alert)} would alert Slack` +
+        (res.legacy_skipped ? ` &middot; ${esc(res.legacy_skipped)} older incidents not checked` : '') + '</p>';
+      if (moves.length) {
+        html += '<ul>' + moves.map(c =>
+          `<li class="mono">${esc(c.file_path)} ${sev(c.old_severity)} &rarr; ${sev(c.new_severity)}` +
+          ` (${esc(c.new_reason)})${c.would_alert ? ' &middot; <strong>alerts</strong>' : ''}</li>`).join('') + '</ul>';
+      }
+      out.innerHTML = html;
     }
     async function retryNow(retryId) {
       await fetch(`/api/webhook-retries/${retryId}/retry-now`, { method: 'POST' });

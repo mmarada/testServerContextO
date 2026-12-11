@@ -950,3 +950,38 @@ def read_recent_severity_changes_sync(
         return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
+
+
+def read_classification_inputs_sync(
+    db_path: str | Path,
+) -> tuple[list[dict[str, Any]], int]:
+    """Sync twin of ContextStore.get_classification_inputs() for Flask.
+
+    Same rows and legacy count. A DB from before the explain() inputs were
+    recorded (no error_type column) has nothing replayable: ([], 0).
+    """
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            cur = conn.execute(
+                """
+                SELECT incident_id, trace_id, file_path, error_type,
+                       classified_error_count, severity, severity_reason,
+                       digest_queued_at, digested_at
+                FROM incident_log
+                WHERE error_type IS NOT NULL AND classified_error_count IS NOT NULL
+                """
+            )
+        except sqlite3.OperationalError:
+            return [], 0
+        rows = [dict(r) for r in cur.fetchall()]
+        legacy = conn.execute(
+            """
+            SELECT COUNT(*) FROM incident_log
+            WHERE error_type IS NULL OR classified_error_count IS NULL
+            """
+        ).fetchone()[0]
+        return rows, int(legacy)
+    finally:
+        conn.close()
